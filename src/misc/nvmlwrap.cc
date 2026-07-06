@@ -8,6 +8,7 @@
 #include "checks.h"
 #include "debug.h"
 
+#include <cuda_runtime.h>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -201,7 +202,24 @@ ncclResult_t ncclNvmlEnsureInitialized() {
 ncclResult_t ncclNvmlDeviceGetHandleByPciBusId(const char* pciBusId, nvmlDevice_t* device) {
   NCCLCHECK(ncclNvmlEnsureInitialized());
   std::lock_guard<std::mutex> locked(lock);
-  NVMLCHECK(nvmlDeviceGetHandleByPciBusId, pciBusId, device);
+  nvmlReturn_t ret = pfn_nvmlDeviceGetHandleByPciBusId(pciBusId, device);
+  if (ret != NVML_SUCCESS) {
+    // CEREBRIUM: after a cross-GPU cuda-checkpoint restore, libcuda's cached PCI
+    // bus-id is the producer's (stale) value that NVML cannot resolve in this
+    // pod, so NCCL init would abort. CUDA is self-consistent (its own
+    // cudaDeviceGetByPCIBusId reverses the same cached mapping), so recover the
+    // CUDA device from the stale bus-id and resolve the NVML handle by index
+    // (NVML enumerates GPUs in CUDA device order in our sandboxes).
+    int cudaDev = -1;
+    if (cudaDeviceGetByPCIBusId(&cudaDev, pciBusId) == cudaSuccess &&
+        cudaDev >= 0 && cudaDev < ncclNvmlDeviceCount) {
+      *device = ncclNvmlDevices[cudaDev].handle;
+      INFO(NCCL_INIT, "CEREBRIUM: nvmlDeviceGetHandleByPciBusId(%s) failed; recovered via CUDA device %d / NVML index", pciBusId, cudaDev);
+      return ncclSuccess;
+    }
+    WARN("nvmlDeviceGetHandleByPciBusId(%s) failed: %s", pciBusId, pfn_nvmlErrorString(ret));
+    return ncclSystemError;
+  }
   return ncclSuccess;
 }
 
