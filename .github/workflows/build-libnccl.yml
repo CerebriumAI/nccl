@@ -1,0 +1,33 @@
+name: build-libnccl
+# Builds the Cerebrium-patched libnccl.so.2 and publishes it as a release asset
+# so customer apps can curl it in pre_build_commands. No GPU needed (compile only).
+on:
+  push:
+    branches: [cerebrium/crossgpu-busid]
+    paths: [src/**, cerebrium/**, .github/workflows/build-libnccl.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build patched libnccl.so.2
+        run: |
+          docker build -f cerebrium/build.Dockerfile -t cerebrium-nccl:build .
+          cid=$(docker create cerebrium-nccl:build)
+          docker cp "$cid":/nccl/build/lib/. ./out/
+          docker rm "$cid"
+          ls -la ./out/
+          cp ./out/libnccl.so.2.21.5 ./libnccl.so.2
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: cerebrium-nccl-2.21.5
+          name: "Cerebrium NCCL 2.21.5 (cross-GPU checkpoint fix)"
+          body: "Patched libnccl.so.2 (NCCL 2.21.5 + cross-GPU cuda-checkpoint restore fix). See cerebrium/README.md."
+          files: |
+            libnccl.so.2
