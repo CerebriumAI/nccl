@@ -1,6 +1,6 @@
 # Cerebrium NCCL fork — cross-GPU checkpoint/restore fix
 
-Fork of NVIDIA/nccl. Branch `cerebrium/crossgpu-busid` = upstream `v2.21.5-1` + one patch.
+Fork of NVIDIA/nccl. Two patch branches (same fix, version-matched): `cerebrium/crossgpu-busid` (2.21.5) and `cerebrium/crossgpu-busid-2.28.9` (2.28.9, matches current vLLM torch).
 
 ## Why
 
@@ -51,31 +51,40 @@ versions off the matching upstream tag as needed).
 ## Customer usage (self-service, for testing multi-GPU checkpointing)
 
 Multi-GPU (tensor-parallel) checkpoint/restore needs this patched NCCL so a
-cross-GPU restore doesn't crash. Apply it in your app's `cerebrium.toml` by
-overlaying the prebuilt lib over the one your `torch`/`vllm` install pulls in
-(`nvidia-nccl-cu12`). **Match the version** — this release is NCCL **2.21.5**
-(check yours: `python -c "import torch;print(torch.cuda.nccl.version())"`).
+cross-GPU restore doesn't crash. You must overlay a patched `libnccl.so.2` that
+**matches the exact NCCL version** your `torch`/`vllm` pulls in via the
+`nvidia-nccl-cu12` wheel. **NCCL is NOT forward-compatible** — an older lib under
+newer-compiled torch fails at import (`undefined symbol: ncclCommWindowDeregister`).
+Check your version: `python -c "import torch;print(torch.cuda.nccl.version())"`.
+Current vLLM ships **2.28.9** → branch `cerebrium/crossgpu-busid-2.28.9`.
 
-```toml
-[cerebrium.deployment]
-pre_build_commands = [
-  # fetch the Cerebrium-patched libnccl.so.2 (cross-GPU checkpoint fix)
-  "curl -fsSL -o /tmp/libnccl.so.2 https://github.com/CerebriumAI/nccl/releases/download/cerebrium-nccl-2.21.5/libnccl.so.2",
-  # overlay it over the nvidia-nccl-cu12 wheel's copy that torch loads
-  "cp /tmp/libnccl.so.2 \"$(python3 -c 'import os,nvidia.nccl;print(os.path.join(os.path.dirname(nvidia.nccl.__file__),\"lib\"))')/libnccl.so.2\"",
-]
+**Recommended: build the matching version in a multi-stage build** (auto
+version-match, no hosted artifact). Validated end-to-end on a real vLLM TP=2
+cross-GPU restore.
+
+```dockerfile
+FROM nvidia/cuda:12.1.1-devel-ubuntu22.04 AS nccl
+RUN apt-get update && apt-get install -y build-essential python3 git
+RUN git clone --depth 1 -b cerebrium/crossgpu-busid-2.28.9 https://github.com/CerebriumAI/nccl /nccl \
+ && cd /nccl && make -j"$(nproc)" src.build NVCC_GENCODE="-gencode=arch=compute_90,code=sm_90"
+# ... your app image (base + pip install torch/vllm) ...
+COPY --from=nccl /nccl/build/lib/libnccl.so.2.28.9 /tmp/libnccl.so.2
+RUN cp /tmp/libnccl.so.2 "$(find / -path '*/nvidia/nccl/lib/libnccl.so.2' ! -path '*/.cache/*' | head -1)"
 ```
 
-Also set these (checkpoint-safe transport) before NCCL initializes — e.g. at the
-top of `main.py`:
+**Required env** — set BEFORE NCCL/torch initializes (top of `main.py`). Both the
+NCCL *and* gloo bindings must be loopback so they survive restore into a new pod:
 
 ```python
 import os
-os.environ.setdefault("NCCL_P2P_DISABLE", "1")       # cuda-checkpoint can't round-trip P2P/IPC memory
-os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")    # netns-portable bootstrap across restore
+os.environ.setdefault("NCCL_P2P_DISABLE", "1")     # cuda-checkpoint can't round-trip P2P/IPC memory
+os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")  # NCCL bootstrap survives netns/IP change
+os.environ.setdefault("VLLM_HOST_IP", "127.0.0.1") # vLLM gloo/TCPStore binds loopback (else "gloo pair: Connection closed by peer <old-pod-ip>")
+os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
 ```
 
-This fixes NCCL's cross-GPU-restore crash. The rest of the checkpointing pattern
-(tear NCCL down before the snapshot, bring it back after restore; `gpu_count>1`;
-`enable_sleep_mode=True` for vLLM) is your app's responsibility — see the
-Cerebrium checkpointing docs / examples.
+This fixes the cross-GPU-restore crashes (NCCL `nvmlDeviceGetHandleByPciBusId Not
+Found` + gloo stale-IP). The rest of the checkpointing pattern (tear NCCL down
+before the snapshot / bring it back after restore via a defer-init worker
+extension; `gpu_count>1`; `enable_sleep_mode=True` for vLLM) is your app's
+responsibility — see the Cerebrium checkpointing docs / examples.
